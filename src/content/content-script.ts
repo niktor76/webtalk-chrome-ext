@@ -5,6 +5,7 @@ import {
   fetchTranscript,
   hasTranscripts
 } from '../lib/youtube-transcript';
+import { escapeHtml } from '../lib/html-utils';
 
 // Schema.org structured data type
 interface SchemaOrgData {
@@ -1062,15 +1063,6 @@ function showDebugModal(content: ContentExtractionResult): void {
 
   // Inject into page
   document.body.appendChild(modalContainer);
-}
-
-/**
- * Escape HTML to prevent XSS
- */
-function escapeHtml(text: string): string {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
 }
 
 // Message handler - listen for requests from service worker
