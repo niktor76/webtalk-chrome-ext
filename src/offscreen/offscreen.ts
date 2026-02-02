@@ -28,7 +28,7 @@ const MIN_CHUNKS_BEFORE_PLAY = 3; // Wait for 3 chunks before starting
 let playbackContext: AudioContext | null = null;
 let captureContext: AudioContext | null = null;
 let mediaStream: MediaStream | null = null;
-let audioProcessor: ScriptProcessorNode | null = null;
+let scriptProcessor: ScriptProcessorNode | null = null;
 let geminiClient: GeminiLiveClient | null = null;
 let isCapturing = false;
 
@@ -39,6 +39,10 @@ let isPlaying = false;
 let nextScheduledTime = 0;
 let playbackStarted = false;
 let schedulerRunning = false;
+
+// Interruption handling - add grace period to prevent echo-triggered interruptions
+let lastAudioReceiveTime = 0;
+const INTERRUPTION_GRACE_PERIOD_MS = 500; // Ignore interruptions for 500ms after receiving audio
 
 interface ExtractedImage {
   src: string;
@@ -72,6 +76,13 @@ async function startSession(config: SessionConfig): Promise<void> {
       sampleRate: PLAYBACK_SAMPLE_RATE,
       latencyHint: 'playback'
     });
+
+    // Resume playback context - required by Chrome's autoplay policy
+    // AudioContexts may start in "suspended" state and must be explicitly resumed
+    console.log('[Offscreen] Playback AudioContext initial state:', playbackContext.state);
+    console.log('[Offscreen] Playback AudioContext sample rate:', playbackContext.sampleRate);
+    await playbackContext.resume();
+    console.log('[Offscreen] Playback AudioContext after resume:', playbackContext.state);
 
     // Request microphone permission and start capture
     await startAudioCapture();
@@ -113,7 +124,13 @@ async function startSession(config: SessionConfig): Promise<void> {
           break;
         case 'interrupted':
           // Clear buffer on interruption (user started speaking)
-          clearPlaybackBuffer();
+          // BUT: ignore if we're in the grace period (likely echo, not user)
+          if (shouldHonorInterruption()) {
+            console.log('[Offscreen] Honoring interruption - clearing buffer');
+            clearPlaybackBuffer();
+          } else {
+            console.log('[Offscreen] Ignoring interruption (within grace period)');
+          }
           break;
         case 'error':
           notifyServiceWorker({
@@ -150,9 +167,9 @@ async function stopSession(): Promise<void> {
   isCapturing = false;
 
   // Stop audio capture
-  if (audioProcessor) {
-    audioProcessor.disconnect();
-    audioProcessor = null;
+  if (scriptProcessor) {
+    scriptProcessor.disconnect();
+    scriptProcessor = null;
   }
 
   if (mediaStream) {
@@ -194,7 +211,19 @@ function clearPlaybackBuffer(): void {
 }
 
 /**
+ * Check if we should honor an interruption event
+ * Returns false if we're within the grace period after receiving audio
+ * This prevents echo-triggered false interruptions
+ */
+function shouldHonorInterruption(): boolean {
+  const timeSinceLastAudio = Date.now() - lastAudioReceiveTime;
+  return timeSinceLastAudio > INTERRUPTION_GRACE_PERIOD_MS;
+}
+
+/**
  * Start capturing audio from the microphone
+ * Note: Uses ScriptProcessorNode (deprecated but stable)
+ * TODO: Migrate to AudioWorklet for better performance
  */
 async function startAudioCapture(): Promise<void> {
   console.log('[Offscreen] Starting microphone capture at', MICROPHONE_SAMPLE_RATE, 'Hz');
@@ -223,15 +252,22 @@ async function startAudioCapture(): Promise<void> {
 
     // Create separate audio context for capture (16kHz)
     captureContext = new AudioContext({ sampleRate: MICROPHONE_SAMPLE_RATE });
+
+    // Resume capture context - required by Chrome's autoplay policy
+    if (captureContext.state === 'suspended') {
+      console.log('[Offscreen] Resuming capture AudioContext...');
+      await captureContext.resume();
+      console.log('[Offscreen] Capture AudioContext state:', captureContext.state);
+    }
+
     const source = captureContext.createMediaStreamSource(mediaStream);
 
     // Use ScriptProcessorNode for raw PCM access
-    // Note: ScriptProcessorNode is deprecated but still works
-    // AudioWorklet would be better but requires more setup
+    // Note: ScriptProcessorNode is deprecated but still works reliably
     const bufferSize = 4096;
-    audioProcessor = captureContext.createScriptProcessor(bufferSize, 1, 1);
+    scriptProcessor = captureContext.createScriptProcessor(bufferSize, 1, 1);
 
-    audioProcessor.onaudioprocess = (event) => {
+    scriptProcessor.onaudioprocess = (event) => {
       if (!isCapturing || !geminiClient) return;
 
       const inputBuffer = event.inputBuffer.getChannelData(0);
@@ -254,8 +290,8 @@ async function startAudioCapture(): Promise<void> {
       }
     };
 
-    source.connect(audioProcessor);
-    audioProcessor.connect(captureContext.destination);
+    source.connect(scriptProcessor);
+    scriptProcessor.connect(captureContext.destination);
 
     isCapturing = true;
     console.log('[Offscreen] Microphone capture started');
@@ -276,6 +312,9 @@ async function startAudioCapture(): Promise<void> {
  */
 function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   if (!playbackContext) return;
+
+  // Track when we last received audio (for interruption grace period)
+  lastAudioReceiveTime = Date.now();
 
   // Convert 16-bit PCM to Float32
   const newSamples = decodePCM16ToFloat32(pcmData);
@@ -324,6 +363,13 @@ function runScheduler(): void {
     return;
   }
 
+  // Ensure AudioContext is running - it can get suspended
+  if (playbackContext.state === 'suspended') {
+    playbackContext.resume().then(() => {
+      console.log('[Offscreen] Playback context resumed during scheduler');
+    });
+  }
+
   // Check if we have samples to play
   if (audioBuffer.totalSamples === 0) {
     isPlaying = false;
@@ -340,6 +386,17 @@ function runScheduler(): void {
   // Schedule audio ahead by this amount (lookahead buffer)
   const lookahead = 0.1; // 100ms lookahead
   const currentTime = playbackContext.currentTime;
+
+  // One-time diagnostic log when playback starts
+  if (nextScheduledTime === 0) {
+    console.log('[Offscreen] Starting audio scheduling:', {
+      contextState: playbackContext.state,
+      currentTime: currentTime,
+      bufferedSamples: audioBuffer.totalSamples,
+      sampleRate: playbackContext.sampleRate,
+      destination: playbackContext.destination ? 'connected' : 'missing'
+    });
+  }
 
   // Schedule chunks while we're within the lookahead window
   while (nextScheduledTime < currentTime + lookahead && audioBuffer.totalSamples > 0) {
