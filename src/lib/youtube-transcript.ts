@@ -10,6 +10,31 @@ export interface TranscriptResult {
   segmentCount: number;
 }
 
+// Fallback selectors for YouTube transcript panel (YouTube updates UI frequently)
+const TRANSCRIPT_PANEL_SELECTORS = [
+  'ytd-transcript-search-panel-renderer',
+  '[role=dialog] ytd-transcript-segment-list-renderer',
+  'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-transcript"]',
+  // Potential future selectors
+  '[data-panel-type="transcript"]',
+  '#transcript-panel',
+];
+
+const TRANSCRIPT_CONTAINER_SELECTORS = [
+  '#segments-container',
+  'ytd-transcript-segment-list-renderer',
+  // Potential future selectors
+  '[class*="transcript-segments"]',
+  '[data-transcript-container]',
+];
+
+const TRANSCRIPT_SEGMENT_SELECTORS = [
+  'ytd-transcript-segment-renderer',
+  // Potential future selectors
+  '[class*="transcript-segment"]',
+  '[data-segment-type="transcript"]',
+];
+
 /**
  * Check if current page is a YouTube video page
  */
@@ -69,16 +94,31 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * Find element using fallback selectors
+ */
+function findWithFallback(selectors: string[], context: Element | Document = document): Element | null {
+  for (const selector of selectors) {
+    try {
+      const element = context.querySelector(selector);
+      if (element) {
+        console.log('[YouTube Transcript] Found element with selector:', selector);
+        return element;
+      }
+    } catch {
+      // Invalid selector, skip
+    }
+  }
+  return null;
+}
+
+/**
  * Open the transcript panel by clicking the transcript button
  */
 async function openTranscriptPanel(): Promise<Element | null> {
   console.log('[YouTube Transcript] Looking for transcript panel...');
 
-  // Check if panel is already open
-  let panel =
-    document.querySelector('ytd-transcript-search-panel-renderer') ||
-    document.querySelector('[role=dialog] ytd-transcript-segment-list-renderer') ||
-    document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-transcript"]');
+  // Check if panel is already open using fallback selectors
+  let panel = findWithFallback(TRANSCRIPT_PANEL_SELECTORS);
 
   if (panel) {
     console.log('[YouTube Transcript] Panel already open');
@@ -118,16 +158,13 @@ async function openTranscriptPanel(): Promise<Element | null> {
     return null;
   }
 
-  // Check for panel again
-  panel =
-    document.querySelector('ytd-transcript-search-panel-renderer') ||
-    document.querySelector('[role=dialog] ytd-transcript-segment-list-renderer') ||
-    document.querySelector('ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-transcript"]');
+  // Check for panel again using fallback selectors
+  panel = findWithFallback(TRANSCRIPT_PANEL_SELECTORS);
 
   if (panel) {
     console.log('[YouTube Transcript] Panel found after clicking button');
   } else {
-    console.log('[YouTube Transcript] Panel not found after clicking button');
+    console.log('[YouTube Transcript] Panel not found - tried selectors:', TRANSCRIPT_PANEL_SELECTORS.join(', '));
   }
 
   return panel;
@@ -139,21 +176,31 @@ async function openTranscriptPanel(): Promise<Element | null> {
 function extractTranscriptFromPanel(panel: Element): { text: string; segmentCount: number } {
   console.log('[YouTube Transcript] Extracting transcript from panel...');
 
-  // Find the segments container
-  const container =
-    panel.querySelector('#segments-container') ||
-    panel.querySelector('ytd-transcript-segment-list-renderer');
+  // Find the segments container using fallback selectors
+  const container = findWithFallback(TRANSCRIPT_CONTAINER_SELECTORS, panel);
 
   if (!container) {
-    console.log('[YouTube Transcript] No segments container found');
+    console.log('[YouTube Transcript] No segments container found - tried selectors:', TRANSCRIPT_CONTAINER_SELECTORS.join(', '));
     return { text: '', segmentCount: 0 };
   }
 
-  // Get all segment elements
-  const segments = container.querySelectorAll('ytd-transcript-segment-renderer');
-  console.log('[YouTube Transcript] Found segments:', segments.length);
+  // Get all segment elements using fallback selectors
+  let segments: NodeListOf<Element> | null = null;
+  for (const selector of TRANSCRIPT_SEGMENT_SELECTORS) {
+    try {
+      const found = container.querySelectorAll(selector);
+      if (found.length > 0) {
+        segments = found;
+        console.log('[YouTube Transcript] Found segments with selector:', selector, 'count:', found.length);
+        break;
+      }
+    } catch {
+      // Invalid selector, skip
+    }
+  }
 
-  if (segments.length === 0) {
+  if (!segments || segments.length === 0) {
+    console.log('[YouTube Transcript] No segments found - tried selectors:', TRANSCRIPT_SEGMENT_SELECTORS.join(', '));
     return { text: '', segmentCount: 0 };
   }
 
@@ -271,7 +318,6 @@ export async function hasTranscripts(): Promise<boolean> {
   // Check if video has captions indicator
   const captionsButton = document.querySelector('.ytp-subtitles-button');
   if (captionsButton) {
-    const ariaPressed = captionsButton.getAttribute('aria-pressed');
     const title = captionsButton.getAttribute('title') || '';
     // If there's a subtitles button with options, transcripts are likely available
     if (title.toLowerCase().includes('subtitle') || title.toLowerCase().includes('untertitel')) {
