@@ -8,6 +8,12 @@
 // https://github.com/AnelMusic/Gemini_Audio_Streaming_Buffermanagement
 
 import { GeminiLiveClient, GeminiSessionConfig } from '../lib/gemini-client';
+import {
+  convertToPCM16,
+  decodePCM16ToFloat32,
+  calculateAudioLevel,
+  AudioChunkBuffer
+} from '../lib/audio-utils';
 
 // Audio configuration
 const MICROPHONE_SAMPLE_RATE = 16000; // 16kHz for Gemini input
@@ -26,12 +32,13 @@ let audioProcessor: ScriptProcessorNode | null = null;
 let geminiClient: GeminiLiveClient | null = null;
 let isCapturing = false;
 
-// Improved playback state with precise scheduling
-let audioBuffer: Float32Array = new Float32Array(0);  // Accumulated samples
+// Improved playback state with chunk-based buffering (avoids O(N²) reallocation)
+const audioBuffer = new AudioChunkBuffer();
 let chunksReceived = 0;
 let isPlaying = false;
 let nextScheduledTime = 0;
 let playbackStarted = false;
+let schedulerRunning = false;
 
 interface ExtractedImage {
   src: string;
@@ -178,11 +185,12 @@ async function stopSession(): Promise<void> {
  * Clear playback buffer (on interruption or stop)
  */
 function clearPlaybackBuffer(): void {
-  audioBuffer = new Float32Array(0);
+  audioBuffer.clear();
   chunksReceived = 0;
   isPlaying = false;
   playbackStarted = false;
   nextScheduledTime = 0;
+  schedulerRunning = false;
 }
 
 /**
@@ -260,25 +268,11 @@ async function startAudioCapture(): Promise<void> {
 }
 
 /**
- * Convert Float32Array audio to 16-bit PCM ArrayBuffer
- */
-function convertToPCM16(float32Array: Float32Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(float32Array.length * 2);
-  const view = new DataView(buffer);
-
-  for (let i = 0; i < float32Array.length; i++) {
-    // Clamp to [-1, 1] and convert to 16-bit signed integer
-    const sample = Math.max(-1, Math.min(1, float32Array[i]));
-    const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
-    view.setInt16(i * 2, int16, true); // Little-endian
-  }
-
-  return buffer;
-}
-
-/**
  * Queue audio data for playback with buffering
  * Based on: https://github.com/AnelMusic/Gemini_Audio_Streaming_Buffermanagement
+ *
+ * Uses chunk array instead of buffer reallocation to avoid O(N²) copying.
+ * Chunks are only flattened when actually scheduling playback.
  */
 function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   if (!playbackContext) return;
@@ -286,11 +280,8 @@ function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   // Convert 16-bit PCM to Float32
   const newSamples = decodePCM16ToFloat32(pcmData);
 
-  // Append to buffer (reuse array when possible to reduce GC)
-  const combinedBuffer = new Float32Array(audioBuffer.length + newSamples.length);
-  combinedBuffer.set(audioBuffer);
-  combinedBuffer.set(newSamples, audioBuffer.length);
-  audioBuffer = combinedBuffer;
+  // Append chunk to buffer (O(1) instead of O(N) copy)
+  audioBuffer.push(newSamples);
 
   chunksReceived++;
 
@@ -303,40 +294,41 @@ function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   });
 
   // Check if we have enough buffer to start playback
-  if (!playbackStarted && chunksReceived >= MIN_CHUNKS_BEFORE_PLAY && audioBuffer.length >= MIN_BUFFER_SAMPLES) {
+  if (!playbackStarted && chunksReceived >= MIN_CHUNKS_BEFORE_PLAY && audioBuffer.totalSamples >= MIN_BUFFER_SAMPLES) {
     console.log('[Offscreen] Buffer threshold reached, starting playback');
     playbackStarted = true;
-    schedulePlayback();
-  } else if (playbackStarted && !isPlaying) {
-    // Continue scheduling if we have data
-    schedulePlayback();
+    startScheduler();
+  } else if (playbackStarted && !schedulerRunning) {
+    // Restart scheduler if we have data
+    startScheduler();
   }
 }
 
 /**
- * Convert 16-bit PCM to Float32Array
+ * Start the audio scheduler loop using requestAnimationFrame
+ * More precise than setTimeout for smooth audio playback
  */
-function decodePCM16ToFloat32(pcmData: ArrayBuffer): Float32Array {
-  const view = new DataView(pcmData);
-  const numSamples = pcmData.byteLength / 2;
-  const float32 = new Float32Array(numSamples);
-
-  for (let i = 0; i < numSamples; i++) {
-    const int16 = view.getInt16(i * 2, true); // Little-endian
-    float32[i] = int16 / 0x8000; // Convert to float [-1, 1]
-  }
-
-  return float32;
+function startScheduler(): void {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  requestAnimationFrame(runScheduler);
 }
 
 /**
- * Schedule audio playback with precise timing for gapless audio
- * Based on Web Audio API best practices for continuous streaming
+ * Audio scheduler loop - schedules chunks ahead of playback time
+ * Uses Web Audio API timing for gapless audio
  */
-function schedulePlayback(): void {
-  if (!playbackContext || audioBuffer.length === 0) {
+function runScheduler(): void {
+  if (!playbackContext || !schedulerRunning) {
+    schedulerRunning = false;
+    return;
+  }
+
+  // Check if we have samples to play
+  if (audioBuffer.totalSamples === 0) {
     isPlaying = false;
-    if (playbackStarted && audioBuffer.length === 0) {
+    schedulerRunning = false;
+    if (playbackStarted) {
       notifyServiceWorker({ type: 'PLAYBACK_ENDED' });
       playbackStarted = false;
     }
@@ -345,57 +337,40 @@ function schedulePlayback(): void {
 
   isPlaying = true;
 
-  // Calculate chunk size - play in ~100ms chunks for responsive visualization
-  const chunkSamples = Math.min(audioBuffer.length, Math.floor(PLAYBACK_SAMPLE_RATE * 0.1));
-
-  if (chunkSamples === 0) {
-    isPlaying = false;
-    return;
-  }
-
-  // Extract chunk from buffer
-  const chunkData = audioBuffer.slice(0, chunkSamples);
-  audioBuffer = audioBuffer.slice(chunkSamples);
-
-  // Create AudioBuffer for this chunk
-  const audioBufferNode = playbackContext.createBuffer(1, chunkSamples, PLAYBACK_SAMPLE_RATE);
-  audioBufferNode.getChannelData(0).set(chunkData);
-
-  // Create source node
-  const source = playbackContext.createBufferSource();
-  source.buffer = audioBufferNode;
-  source.connect(playbackContext.destination);
-
-  // Schedule precisely for gapless playback
+  // Schedule audio ahead by this amount (lookahead buffer)
+  const lookahead = 0.1; // 100ms lookahead
   const currentTime = playbackContext.currentTime;
-  const startTime = Math.max(currentTime, nextScheduledTime);
 
-  source.start(startTime);
+  // Schedule chunks while we're within the lookahead window
+  while (nextScheduledTime < currentTime + lookahead && audioBuffer.totalSamples > 0) {
+    // Calculate chunk size - play in ~100ms chunks for responsive visualization
+    const chunkSamples = Math.min(audioBuffer.totalSamples, Math.floor(PLAYBACK_SAMPLE_RATE * 0.1));
 
-  // Calculate when this chunk ends
-  const chunkDuration = chunkSamples / PLAYBACK_SAMPLE_RATE;
-  nextScheduledTime = startTime + chunkDuration;
+    if (chunkSamples === 0) break;
 
-  // Schedule next chunk slightly before this one ends
-  const scheduleAhead = chunkDuration * 0.8; // Schedule at 80% of chunk duration
-  setTimeout(() => {
-    if (isPlaying) {
-      schedulePlayback();
-    }
-  }, scheduleAhead * 1000);
-}
+    // Extract chunk from buffer
+    const chunkData = audioBuffer.extractSamples(chunkSamples);
 
-/**
- * Calculate audio level (RMS) for visualizer
- */
-function calculateAudioLevel(samples: Float32Array): number {
-  let sum = 0;
-  for (let i = 0; i < samples.length; i++) {
-    sum += samples[i] * samples[i];
+    // Create AudioBuffer for this chunk
+    const audioBufferNode = playbackContext.createBuffer(1, chunkSamples, PLAYBACK_SAMPLE_RATE);
+    audioBufferNode.getChannelData(0).set(chunkData);
+
+    // Create source node
+    const source = playbackContext.createBufferSource();
+    source.buffer = audioBufferNode;
+    source.connect(playbackContext.destination);
+
+    // Schedule precisely for gapless playback
+    const startTime = Math.max(currentTime, nextScheduledTime);
+    source.start(startTime);
+
+    // Calculate when this chunk ends
+    const chunkDuration = chunkSamples / PLAYBACK_SAMPLE_RATE;
+    nextScheduledTime = startTime + chunkDuration;
   }
-  const rms = Math.sqrt(sum / samples.length);
-  // Normalize to 0-1 range with some amplification
-  return Math.min(1, rms * 3);
+
+  // Continue the scheduler loop
+  requestAnimationFrame(runScheduler);
 }
 
 /**
