@@ -28,7 +28,7 @@ const MIN_CHUNKS_BEFORE_PLAY = 3; // Wait for 3 chunks before starting
 let playbackContext: AudioContext | null = null;
 let captureContext: AudioContext | null = null;
 let mediaStream: MediaStream | null = null;
-let scriptProcessor: ScriptProcessorNode | null = null;
+let audioProcessor: ScriptProcessorNode | null = null;
 let geminiClient: GeminiLiveClient | null = null;
 let isCapturing = false;
 
@@ -38,7 +38,6 @@ let chunksReceived = 0;
 let isPlaying = false;
 let nextScheduledTime = 0;
 let playbackStarted = false;
-let schedulerRunning = false;
 
 // Interruption handling - add grace period to prevent echo-triggered interruptions
 let lastAudioReceiveTime = 0;
@@ -76,13 +75,6 @@ async function startSession(config: SessionConfig): Promise<void> {
       sampleRate: PLAYBACK_SAMPLE_RATE,
       latencyHint: 'playback'
     });
-
-    // Resume playback context - required by Chrome's autoplay policy
-    // AudioContexts may start in "suspended" state and must be explicitly resumed
-    console.log('[Offscreen] Playback AudioContext initial state:', playbackContext.state);
-    console.log('[Offscreen] Playback AudioContext sample rate:', playbackContext.sampleRate);
-    await playbackContext.resume();
-    console.log('[Offscreen] Playback AudioContext after resume:', playbackContext.state);
 
     // Request microphone permission and start capture
     await startAudioCapture();
@@ -167,9 +159,9 @@ async function stopSession(): Promise<void> {
   isCapturing = false;
 
   // Stop audio capture
-  if (scriptProcessor) {
-    scriptProcessor.disconnect();
-    scriptProcessor = null;
+  if (audioProcessor) {
+    audioProcessor.disconnect();
+    audioProcessor = null;
   }
 
   if (mediaStream) {
@@ -207,7 +199,6 @@ function clearPlaybackBuffer(): void {
   isPlaying = false;
   playbackStarted = false;
   nextScheduledTime = 0;
-  schedulerRunning = false;
 }
 
 /**
@@ -222,8 +213,6 @@ function shouldHonorInterruption(): boolean {
 
 /**
  * Start capturing audio from the microphone
- * Note: Uses ScriptProcessorNode (deprecated but stable)
- * TODO: Migrate to AudioWorklet for better performance
  */
 async function startAudioCapture(): Promise<void> {
   console.log('[Offscreen] Starting microphone capture at', MICROPHONE_SAMPLE_RATE, 'Hz');
@@ -252,22 +241,15 @@ async function startAudioCapture(): Promise<void> {
 
     // Create separate audio context for capture (16kHz)
     captureContext = new AudioContext({ sampleRate: MICROPHONE_SAMPLE_RATE });
-
-    // Resume capture context - required by Chrome's autoplay policy
-    if (captureContext.state === 'suspended') {
-      console.log('[Offscreen] Resuming capture AudioContext...');
-      await captureContext.resume();
-      console.log('[Offscreen] Capture AudioContext state:', captureContext.state);
-    }
-
     const source = captureContext.createMediaStreamSource(mediaStream);
 
     // Use ScriptProcessorNode for raw PCM access
-    // Note: ScriptProcessorNode is deprecated but still works reliably
+    // Note: ScriptProcessorNode is deprecated but still works
+    // AudioWorklet would be better but requires more setup
     const bufferSize = 4096;
-    scriptProcessor = captureContext.createScriptProcessor(bufferSize, 1, 1);
+    audioProcessor = captureContext.createScriptProcessor(bufferSize, 1, 1);
 
-    scriptProcessor.onaudioprocess = (event) => {
+    audioProcessor.onaudioprocess = (event) => {
       if (!isCapturing || !geminiClient) return;
 
       const inputBuffer = event.inputBuffer.getChannelData(0);
@@ -290,8 +272,8 @@ async function startAudioCapture(): Promise<void> {
       }
     };
 
-    source.connect(scriptProcessor);
-    scriptProcessor.connect(captureContext.destination);
+    source.connect(audioProcessor);
+    audioProcessor.connect(captureContext.destination);
 
     isCapturing = true;
     console.log('[Offscreen] Microphone capture started');
@@ -303,12 +285,12 @@ async function startAudioCapture(): Promise<void> {
   }
 }
 
+
 /**
  * Queue audio data for playback with buffering
  * Based on: https://github.com/AnelMusic/Gemini_Audio_Streaming_Buffermanagement
  *
- * Uses chunk array instead of buffer reallocation to avoid O(N²) copying.
- * Chunks are only flattened when actually scheduling playback.
+ * Uses AudioChunkBuffer for O(1) appending instead of O(N) Float32Array copying
  */
 function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   if (!playbackContext) return;
@@ -336,45 +318,26 @@ function queueAudioForPlayback(pcmData: ArrayBuffer): void {
   if (!playbackStarted && chunksReceived >= MIN_CHUNKS_BEFORE_PLAY && audioBuffer.totalSamples >= MIN_BUFFER_SAMPLES) {
     console.log('[Offscreen] Buffer threshold reached, starting playback');
     playbackStarted = true;
-    startScheduler();
-  } else if (playbackStarted && !schedulerRunning) {
-    // Restart scheduler if we have data
-    startScheduler();
+    schedulePlayback();
+  } else if (playbackStarted && !isPlaying) {
+    // Continue scheduling if we have data
+    schedulePlayback();
   }
 }
 
-/**
- * Start the audio scheduler loop using requestAnimationFrame
- * More precise than setTimeout for smooth audio playback
- */
-function startScheduler(): void {
-  if (schedulerRunning) return;
-  schedulerRunning = true;
-  requestAnimationFrame(runScheduler);
-}
 
 /**
- * Audio scheduler loop - schedules chunks ahead of playback time
- * Uses Web Audio API timing for gapless audio
+ * Schedule audio playback with precise timing for gapless audio
+ * Based on Web Audio API best practices for continuous streaming
+ *
+ * IMPORTANT: Uses setTimeout, NOT requestAnimationFrame!
+ * requestAnimationFrame doesn't work reliably in offscreen documents
+ * because they have no visible rendering surface.
  */
-function runScheduler(): void {
-  if (!playbackContext || !schedulerRunning) {
-    schedulerRunning = false;
-    return;
-  }
-
-  // Ensure AudioContext is running - it can get suspended
-  if (playbackContext.state === 'suspended') {
-    playbackContext.resume().then(() => {
-      console.log('[Offscreen] Playback context resumed during scheduler');
-    });
-  }
-
-  // Check if we have samples to play
-  if (audioBuffer.totalSamples === 0) {
+function schedulePlayback(): void {
+  if (!playbackContext || audioBuffer.totalSamples === 0) {
     isPlaying = false;
-    schedulerRunning = false;
-    if (playbackStarted) {
+    if (playbackStarted && audioBuffer.totalSamples === 0) {
       notifyServiceWorker({ type: 'PLAYBACK_ENDED' });
       playbackStarted = false;
     }
@@ -383,51 +346,44 @@ function runScheduler(): void {
 
   isPlaying = true;
 
-  // Schedule audio ahead by this amount (lookahead buffer)
-  const lookahead = 0.1; // 100ms lookahead
+  // Calculate chunk size - play in ~100ms chunks for responsive visualization
+  const chunkSamples = Math.min(audioBuffer.totalSamples, Math.floor(PLAYBACK_SAMPLE_RATE * 0.1));
+
+  if (chunkSamples === 0) {
+    isPlaying = false;
+    return;
+  }
+
+  // Extract chunk from buffer (uses AudioChunkBuffer for efficient extraction)
+  const chunkData = audioBuffer.extractSamples(chunkSamples);
+
+  // Create AudioBuffer for this chunk
+  const audioBufferNode = playbackContext.createBuffer(1, chunkSamples, PLAYBACK_SAMPLE_RATE);
+  audioBufferNode.getChannelData(0).set(chunkData);
+
+  // Create source node
+  const source = playbackContext.createBufferSource();
+  source.buffer = audioBufferNode;
+  source.connect(playbackContext.destination);
+
+  // Schedule precisely for gapless playback
   const currentTime = playbackContext.currentTime;
+  const startTime = Math.max(currentTime, nextScheduledTime);
 
-  // One-time diagnostic log when playback starts
-  if (nextScheduledTime === 0) {
-    console.log('[Offscreen] Starting audio scheduling:', {
-      contextState: playbackContext.state,
-      currentTime: currentTime,
-      bufferedSamples: audioBuffer.totalSamples,
-      sampleRate: playbackContext.sampleRate,
-      destination: playbackContext.destination ? 'connected' : 'missing'
-    });
-  }
+  source.start(startTime);
 
-  // Schedule chunks while we're within the lookahead window
-  while (nextScheduledTime < currentTime + lookahead && audioBuffer.totalSamples > 0) {
-    // Calculate chunk size - play in ~100ms chunks for responsive visualization
-    const chunkSamples = Math.min(audioBuffer.totalSamples, Math.floor(PLAYBACK_SAMPLE_RATE * 0.1));
+  // Calculate when this chunk ends
+  const chunkDuration = chunkSamples / PLAYBACK_SAMPLE_RATE;
+  nextScheduledTime = startTime + chunkDuration;
 
-    if (chunkSamples === 0) break;
-
-    // Extract chunk from buffer
-    const chunkData = audioBuffer.extractSamples(chunkSamples);
-
-    // Create AudioBuffer for this chunk
-    const audioBufferNode = playbackContext.createBuffer(1, chunkSamples, PLAYBACK_SAMPLE_RATE);
-    audioBufferNode.getChannelData(0).set(chunkData);
-
-    // Create source node
-    const source = playbackContext.createBufferSource();
-    source.buffer = audioBufferNode;
-    source.connect(playbackContext.destination);
-
-    // Schedule precisely for gapless playback
-    const startTime = Math.max(currentTime, nextScheduledTime);
-    source.start(startTime);
-
-    // Calculate when this chunk ends
-    const chunkDuration = chunkSamples / PLAYBACK_SAMPLE_RATE;
-    nextScheduledTime = startTime + chunkDuration;
-  }
-
-  // Continue the scheduler loop
-  requestAnimationFrame(runScheduler);
+  // Schedule next chunk slightly before this one ends
+  // Using setTimeout (NOT requestAnimationFrame) - works in offscreen documents
+  const scheduleAhead = chunkDuration * 0.8; // Schedule at 80% of chunk duration
+  setTimeout(() => {
+    if (isPlaying) {
+      schedulePlayback();
+    }
+  }, scheduleAhead * 1000);
 }
 
 /**
